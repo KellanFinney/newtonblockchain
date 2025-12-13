@@ -1,0 +1,16 @@
+# Newton Insights DLT - Dependencies
+# Install with: pip install -r requirements.txt
+
+# Core API framework
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+
+# Data validation
+pydantic==2.5.3
+
+# HTTP client for testing
+httpx==0.26.0
+
+# Optional: Production ASGI server
+gunicorn==21.2.0
+
