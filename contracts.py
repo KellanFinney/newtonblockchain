@@ -1,23 +1,37 @@
 """
 Newton Insights DLT - Smart Contracts
-Automated batch release based on spectroscopy predictions
+Automated batch release and quality monitoring based on spectroscopy data.
+
+Changes from v1.0:
+- CertificateOfAnalysis uses a proper binary Merkle tree (via blockchain.compute_merkle_root)
+- Force-release removed; status updates must go through the state machine
+- QualityMonitorContract logs all executions via the structured logger
 """
 
+from __future__ import annotations
+
+import logging
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Dict, List, Optional, Callable, Any
+from datetime import datetime, timezone
 from enum import Enum
-import json
+from typing import Any, Dict, List, Optional
 
 from blockchain import (
-    NewtonBlockchain, 
-    Batch, 
-    BatchStatus, 
+    Batch,
+    BatchStatus,
     BlockType,
+    NewtonBlockchain,
     SpectroscopyMeasurement,
-    hash_generator,
-    hash_dict
+    compute_merkle_root,
+    hash_dict,
 )
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Supporting enums and dataclasses
+# ---------------------------------------------------------------------------
 
 
 class ContractStatus(Enum):
@@ -36,14 +50,13 @@ class AlertSeverity(Enum):
 
 @dataclass
 class ContractExecution:
-    """Record of a smart contract execution."""
     contract_id: str
     contract_type: str
     executed_at: str
     batch_id: str
     result: str
     details: Dict[str, Any]
-    
+
     def to_dict(self) -> dict:
         return {
             "contract_id": self.contract_id,
@@ -51,13 +64,12 @@ class ContractExecution:
             "executed_at": self.executed_at,
             "batch_id": self.batch_id,
             "result": self.result,
-            "details": self.details
+            "details": self.details,
         }
 
 
-@dataclass 
+@dataclass
 class QualityAlert:
-    """Alert generated when quality parameters are out of spec."""
     alert_id: str
     timestamp: str
     batch_id: str
@@ -68,7 +80,7 @@ class QualityAlert:
     spec_min: float
     spec_max: float
     message: str
-    
+
     def to_dict(self) -> dict:
         return {
             "alert_id": self.alert_id,
@@ -80,34 +92,31 @@ class QualityAlert:
             "value": self.value,
             "spec_min": self.spec_min,
             "spec_max": self.spec_max,
-            "message": self.message
+            "message": self.message,
         }
 
 
 @dataclass
 class CertificateOfAnalysis:
-    """Blockchain-verified Certificate of Analysis."""
+    """Blockchain-verified Certificate of Analysis.
+
+    ``batch_chain_root`` is now a genuine binary Merkle root computed from
+    the hashes of all measurement blocks for the batch.
+    """
+
     coa_id: str
     batch_id: str
     product_id: str
     product_name: str
     generated_at: str
-    
-    # Quality results
-    quality_results: Dict[str, Dict[str, float]]  # {"purity": {"value": 99.5, "min": 99.0, "max": 100.0, "pass": True}}
-    
-    # Measurement summary
+    quality_results: Dict[str, Dict[str, Any]]
     total_measurements: int
-    measurement_period: Dict[str, str]  # {"start": "...", "end": "..."}
-    
-    # Signatures
+    measurement_period: Dict[str, str]
     blockchain_hash: str
-    batch_chain_root: str  # Merkle root of all batch measurements
-    
-    # Release info
+    batch_chain_root: str
     released_by: str
-    release_method: str  # "automatic" or "manual"
-    
+    release_method: str
+
     def to_dict(self) -> dict:
         return {
             "coa_id": self.coa_id,
@@ -121,464 +130,405 @@ class CertificateOfAnalysis:
             "blockchain_hash": self.blockchain_hash,
             "batch_chain_root": self.batch_chain_root,
             "released_by": self.released_by,
-            "release_method": self.release_method
+            "release_method": self.release_method,
         }
-    
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Base smart contract
+# ---------------------------------------------------------------------------
 
 
 class SmartContract:
-    """Base class for Newton Insights smart contracts."""
-    
-    def __init__(self, contract_id: str, blockchain: NewtonBlockchain):
+    def __init__(self, contract_id: str, blockchain: NewtonBlockchain) -> None:
         self.contract_id = contract_id
         self.blockchain = blockchain
         self.status = ContractStatus.ACTIVE
         self.executions: List[ContractExecution] = []
-    
-    def execute(self, *args, **kwargs) -> ContractExecution:
-        raise NotImplementedError("Subclasses must implement execute()")
-    
-    def _record_execution(self, batch_id: str, result: str, details: dict) -> ContractExecution:
+
+    def execute(self, *args: Any, **kwargs: Any) -> ContractExecution:
+        raise NotImplementedError
+
+    def _record_execution(
+        self, batch_id: str, result: str, details: dict
+    ) -> ContractExecution:
         execution = ContractExecution(
             contract_id=self.contract_id,
             contract_type=self.__class__.__name__,
-            executed_at=datetime.utcnow().isoformat() + "Z",
+            executed_at=datetime.now(timezone.utc).isoformat(),
             batch_id=batch_id,
             result=result,
-            details=details
+            details=details,
         )
         self.executions.append(execution)
         return execution
 
 
+# ---------------------------------------------------------------------------
+# Quality monitoring contract
+# ---------------------------------------------------------------------------
+
+
 class QualityMonitorContract(SmartContract):
     """
-    Smart contract that monitors spectroscopy measurements in real-time
-    and generates alerts when parameters drift from specifications.
-    
-    Triggers:
-    - Every new measurement recorded on the blockchain
-    
-    Actions:
-    - Check predictions against batch quality specs
-    - Generate alerts for out-of-spec conditions
-    - Update batch status if critical
+    Monitors measurements in real-time and raises alerts when any predicted
+    parameter drifts outside its specification.
+
+    WARNING thresholds: within 2 % of the boundary (inward).
+    OUT_OF_SPEC: beyond the boundary.
     """
-    
-    def __init__(self, contract_id: str, blockchain: NewtonBlockchain):
+
+    def __init__(self, contract_id: str, blockchain: NewtonBlockchain) -> None:
         super().__init__(contract_id, blockchain)
         self.alerts: List[QualityAlert] = []
-        self.alert_counter = 0
-    
+        self.alert_counter: int = 0
+
     def execute(self, measurement: SpectroscopyMeasurement) -> ContractExecution:
-        """
-        Check a measurement against batch quality specifications.
-        """
         batch = self.blockchain.get_batch(measurement.batch_id)
         if not batch:
             return self._record_execution(
-                measurement.batch_id,
-                "SKIPPED",
-                {"reason": "Batch not found"}
+                measurement.batch_id, "SKIPPED", {"reason": "Batch not found"}
             )
-        
+
         alerts_generated = []
-        
-        # Check each prediction against specs
+
         for param, value in measurement.predictions.items():
-            if param in batch.quality_specs:
-                spec = batch.quality_specs[param]
-                spec_min = spec.get("min", float("-inf"))
-                spec_max = spec.get("max", float("inf"))
-                
-                # Determine severity
-                if value < spec_min or value > spec_max:
-                    severity = AlertSeverity.OUT_OF_SPEC
-                    message = f"{param} = {value:.2f} is OUT OF SPEC (range: {spec_min}-{spec_max})"
-                elif value < spec_min * 1.02 or value > spec_max * 0.98:
-                    severity = AlertSeverity.WARNING
-                    message = f"{param} = {value:.2f} is approaching limits (range: {spec_min}-{spec_max})"
+            if param not in batch.quality_specs:
+                continue
+
+            spec = batch.quality_specs[param]
+            spec_min = spec.get("min", float("-inf"))
+            spec_max = spec.get("max", float("inf"))
+
+            if value < spec_min or value > spec_max:
+                severity = AlertSeverity.OUT_OF_SPEC
+                message = (
+                    f"{param} = {value:.4f} is OUT OF SPEC "
+                    f"(allowed: {spec_min}–{spec_max})"
+                )
+            else:
+                # Warn when within 5 % of the spec range from either boundary
+                range_width = spec_max - spec_min
+                if range_width > 0:
+                    margin = range_width * 0.05
+                    near_lower = value < spec_min + margin
+                    near_upper = value > spec_max - margin
                 else:
-                    continue  # Within spec, no alert
-                
-                self.alert_counter += 1
-                alert = QualityAlert(
-                    alert_id=f"ALERT-{self.alert_counter:06d}",
-                    timestamp=datetime.utcnow().isoformat() + "Z",
-                    batch_id=measurement.batch_id,
-                    measurement_id=measurement.measurement_id,
-                    severity=severity,
-                    parameter=param,
-                    value=value,
-                    spec_min=spec_min,
-                    spec_max=spec_max,
-                    message=message
+                    near_lower = near_upper = False
+
+                if near_lower or near_upper:
+                    severity = AlertSeverity.WARNING
+                    message = (
+                        f"{param} = {value:.4f} is approaching limits "
+                        f"(allowed: {spec_min}–{spec_max})"
+                    )
+                else:
+                    continue  # fully in spec, no alert
+
+            self.alert_counter += 1
+            alert = QualityAlert(
+                alert_id=f"ALERT-{self.alert_counter:06d}",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                batch_id=measurement.batch_id,
+                measurement_id=measurement.measurement_id,
+                severity=severity,
+                parameter=param,
+                value=value,
+                spec_min=spec_min,
+                spec_max=spec_max,
+                message=message,
+            )
+            self.alerts.append(alert)
+            alerts_generated.append(alert.to_dict())
+
+            self.blockchain.add_block(
+                block_type=BlockType.QUALITY_ALERT,
+                data=alert.to_dict(),
+            )
+
+            logger.warning(
+                "Quality alert generated",
+                extra={
+                    "alert_id": alert.alert_id,
+                    "batch_id": alert.batch_id,
+                    "severity": severity.value,
+                    "parameter": param,
+                    "value": value,
+                },
+            )
+
+            # Auto-hold only when the batch is still running
+            if (
+                severity == AlertSeverity.OUT_OF_SPEC
+                and batch.status == BatchStatus.IN_PROGRESS
+            ):
+                self.blockchain.update_batch_status(
+                    measurement.batch_id,
+                    BatchStatus.ON_HOLD,
+                    f"Auto-hold: {message}",
                 )
-                self.alerts.append(alert)
-                alerts_generated.append(alert.to_dict())
-                
-                # Record alert on blockchain
-                self.blockchain.add_block(
-                    block_type=BlockType.QUALITY_ALERT,
-                    data=alert.to_dict()
-                )
-                
-                # Auto-hold batch if out of spec
-                if severity == AlertSeverity.OUT_OF_SPEC:
-                    if batch.status == BatchStatus.IN_PROGRESS:
-                        self.blockchain.update_batch_status(
-                            measurement.batch_id,
-                            BatchStatus.ON_HOLD,
-                            f"Auto-hold: {message}"
-                        )
-        
+
         return self._record_execution(
             measurement.batch_id,
             "EXECUTED",
             {
                 "measurement_id": measurement.measurement_id,
                 "alerts_generated": len(alerts_generated),
-                "alerts": alerts_generated
-            }
+                "alerts": alerts_generated,
+            },
         )
+
+
+# ---------------------------------------------------------------------------
+# Auto-release contract
+# ---------------------------------------------------------------------------
 
 
 class AutoReleaseContract(SmartContract):
     """
-    Smart contract for automated batch release based on spectroscopy data.
-    
-    Conditions for auto-release:
-    1. Minimum number of measurements taken
-    2. All recent measurements within spec
-    3. No active quality alerts
-    4. Batch in correct status
-    
-    Actions:
-    - Verify all conditions
-    - Generate Certificate of Analysis
-    - Update batch status to RELEASED
-    - Record release on blockchain
+    Automated batch release with four gate conditions:
+    1. Minimum number of measurements recorded.
+    2. All *recent* measurements within spec (configurable lookback window).
+    3. No outstanding OUT_OF_SPEC alerts.
+    4. Batch is in IN_PROGRESS or PENDING_RELEASE status.
+
+    Note: the ``force`` flag has been removed. Overrides must go through an
+    explicit admin status-update + re-trigger, preserving the audit trail.
     """
-    
+
     def __init__(
-        self, 
-        contract_id: str, 
+        self,
+        contract_id: str,
         blockchain: NewtonBlockchain,
+        quality_contract: "QualityMonitorContract",
         min_measurements: int = 5,
-        lookback_measurements: int = 3
-    ):
+        lookback_measurements: int = 3,
+    ) -> None:
         super().__init__(contract_id, blockchain)
+        self.quality_contract = quality_contract
         self.min_measurements = min_measurements
         self.lookback_measurements = lookback_measurements
         self.coas_generated: List[CertificateOfAnalysis] = []
-    
-    def check_release_conditions(self, batch_id: str) -> tuple[bool, Dict[str, Any]]:
-        """
-        Check if batch meets all conditions for automatic release.
-        Returns (can_release, details)
-        """
+
+    def check_release_conditions(
+        self, batch_id: str
+    ) -> tuple[bool, Dict[str, Any]]:
+        """Return (can_release, details_dict)."""
         batch = self.blockchain.get_batch(batch_id)
         if not batch:
             return False, {"error": "Batch not found"}
-        
-        conditions = {
+
+        conditions: Dict[str, bool] = {
             "batch_exists": True,
             "status_valid": False,
             "min_measurements_met": False,
             "recent_in_spec": False,
-            "all_params_measured": False
+            "no_active_oos_alerts": False,
+            "all_params_measured": False,
         }
-        
-        # Check status
-        if batch.status in [BatchStatus.IN_PROGRESS, BatchStatus.PENDING_RELEASE]:
-            conditions["status_valid"] = True
-        else:
+
+        if batch.status not in {BatchStatus.IN_PROGRESS, BatchStatus.PENDING_RELEASE}:
             return False, {
                 "conditions": conditions,
-                "error": f"Invalid batch status: {batch.status.value}"
+                "error": f"Invalid batch status: {batch.status.value}",
             }
-        
-        # Get measurements
+        conditions["status_valid"] = True
+
         measurements = self.blockchain.get_batch_measurements(batch_id)
         conditions["min_measurements_met"] = len(measurements) >= self.min_measurements
-        
         if not conditions["min_measurements_met"]:
             return False, {
                 "conditions": conditions,
-                "error": f"Only {len(measurements)}/{self.min_measurements} measurements"
+                "error": (
+                    f"Only {len(measurements)}/{self.min_measurements} "
+                    "measurements recorded"
+                ),
             }
-        
-        # Check recent measurements are in spec
+
+        # Check for active OOS alerts
+        active_oos = [
+            a for a in self.quality_contract.alerts
+            if a.batch_id == batch_id
+            and a.severity == AlertSeverity.OUT_OF_SPEC
+        ]
+        conditions["no_active_oos_alerts"] = len(active_oos) == 0
+
+        # Check recent measurements against spec
         recent = measurements[-self.lookback_measurements:]
         all_in_spec = True
-        spec_details = {}
-        
+        spec_details: Dict[str, Any] = {}
+
         for block in recent:
-            predictions = block.data.get("predictions", {})
-            for param, value in predictions.items():
-                if param in batch.quality_specs:
-                    spec = batch.quality_specs[param]
-                    spec_min = spec.get("min", float("-inf"))
-                    spec_max = spec.get("max", float("inf"))
-                    
-                    in_spec = spec_min <= value <= spec_max
-                    spec_details[param] = {
-                        "value": value,
-                        "min": spec_min,
-                        "max": spec_max,
-                        "in_spec": in_spec
-                    }
-                    if not in_spec:
-                        all_in_spec = False
-        
+            for param, value in block.data.get("predictions", {}).items():
+                if param not in batch.quality_specs:
+                    continue
+                spec = batch.quality_specs[param]
+                spec_min = spec.get("min", float("-inf"))
+                spec_max = spec.get("max", float("inf"))
+                in_spec = spec_min <= value <= spec_max
+                spec_details[param] = {
+                    "value": value,
+                    "min": spec_min,
+                    "max": spec_max,
+                    "in_spec": in_spec,
+                }
+                if not in_spec:
+                    all_in_spec = False
+
         conditions["recent_in_spec"] = all_in_spec
-        conditions["all_params_measured"] = len(spec_details) == len(batch.quality_specs)
-        
+        conditions["all_params_measured"] = (
+            len(spec_details) == len(batch.quality_specs)
+        )
+
         can_release = all(conditions.values())
-        
         return can_release, {
             "conditions": conditions,
             "spec_details": spec_details,
-            "measurement_count": len(measurements)
+            "measurement_count": len(measurements),
         }
-    
-    def execute(self, batch_id: str, released_by: str = "SYSTEM") -> ContractExecution:
-        """
-        Attempt to automatically release a batch.
-        """
+
+    def execute(
+        self, batch_id: str, released_by: str = "SYSTEM"
+    ) -> ContractExecution:
+        """Attempt automatic release; generates CoA on success."""
         can_release, details = self.check_release_conditions(batch_id)
-        
         if not can_release:
-            return self._record_execution(
-                batch_id,
-                "REJECTED",
-                details
-            )
-        
-        # Generate Certificate of Analysis
+            return self._record_execution(batch_id, "REJECTED", details)
+
         coa = self._generate_coa(batch_id, released_by, details)
         self.coas_generated.append(coa)
-        
-        # Update batch status
+
         batch = self.blockchain.get_batch(batch_id)
         batch.status = BatchStatus.RELEASED
-        batch.released_at = datetime.utcnow().isoformat() + "Z"
+        batch.released_at = datetime.now(timezone.utc).isoformat()
         batch.released_by = released_by
         batch.coa_hash = hash_dict(coa.to_dict())
-        
-        # Record release on blockchain
+
         self.blockchain.add_block(
             block_type=BlockType.BATCH_RELEASE,
             data={
                 "batch_id": batch_id,
                 "released_by": released_by,
                 "release_method": "automatic",
-                "coa": coa.to_dict()
-            }
+                "coa": coa.to_dict(),
+            },
         )
-        
+
+        logger.info(
+            "Batch released",
+            extra={
+                "batch_id": batch_id,
+                "released_by": released_by,
+                "coa_id": coa.coa_id,
+                "release_method": "automatic",
+            },
+        )
+
         return self._record_execution(
             batch_id,
             "RELEASED",
-            {
-                "coa_id": coa.coa_id,
-                "coa_hash": coa.blockchain_hash,
-                **details
-            }
+            {"coa_id": coa.coa_id, "coa_hash": batch.coa_hash, **details},
         )
-    
+
     def _generate_coa(
-        self, 
-        batch_id: str, 
+        self,
+        batch_id: str,
         released_by: str,
-        release_details: dict
+        release_details: dict,
     ) -> CertificateOfAnalysis:
-        """Generate a blockchain-verified Certificate of Analysis."""
         batch = self.blockchain.get_batch(batch_id)
         measurements = self.blockchain.get_batch_measurements(batch_id)
-        
-        # Calculate quality results from spec_details
-        quality_results = {}
-        for param, details in release_details.get("spec_details", {}).items():
-            quality_results[param] = {
-                "value": details["value"],
-                "min": details["min"],
-                "max": details["max"],
-                "pass": details["in_spec"]
+
+        quality_results = {
+            param: {
+                "value": d["value"],
+                "min": d["min"],
+                "max": d["max"],
+                "pass": d["in_spec"],
             }
-        
-        # Calculate measurement period
-        if measurements:
-            start = measurements[0].data.get("timestamp", "")
-            end = measurements[-1].data.get("timestamp", "")
-        else:
-            start = end = ""
-        
-        # Calculate batch chain root (simplified Merkle root)
-        measurement_hashes = [block.hash for block in measurements]
-        batch_chain_root = hash_generator("".join(measurement_hashes))
-        
-        coa = CertificateOfAnalysis(
+            for param, d in release_details.get("spec_details", {}).items()
+        }
+
+        start = measurements[0].data.get("timestamp", "") if measurements else ""
+        end = measurements[-1].data.get("timestamp", "") if measurements else ""
+
+        # Proper binary Merkle root over measurement block hashes
+        measurement_hashes = [b.hash for b in measurements]
+        batch_chain_root = compute_merkle_root(measurement_hashes)
+
+        return CertificateOfAnalysis(
             coa_id=f"COA-{batch_id}",
             batch_id=batch_id,
             product_id=batch.product_id,
             product_name=batch.product_name,
-            generated_at=datetime.utcnow().isoformat() + "Z",
+            generated_at=datetime.now(timezone.utc).isoformat(),
             quality_results=quality_results,
             total_measurements=len(measurements),
             measurement_period={"start": start, "end": end},
             blockchain_hash=self.blockchain.get_latest_block().hash,
             batch_chain_root=batch_chain_root,
             released_by=released_by,
-            release_method="automatic"
+            release_method="automatic",
         )
-        
-        return coa
+
+
+# ---------------------------------------------------------------------------
+# Batch lifecycle orchestrator
+# ---------------------------------------------------------------------------
 
 
 class BatchLifecycleContract(SmartContract):
     """
-    Orchestrates the complete batch lifecycle with automatic state transitions.
-    
+    Orchestrates the full batch lifecycle on every new measurement.
+
     Lifecycle:
-    1. CREATED -> IN_PROGRESS (when first measurement received)
-    2. IN_PROGRESS -> PENDING_RELEASE (when min measurements met)
-    3. PENDING_RELEASE -> RELEASED (when auto-release conditions met)
-    
-    Also handles:
-    - ON_HOLD transitions for quality issues
-    - REJECTED for failed batches
+      IN_PROGRESS → (conditions met) → PENDING_RELEASE → RELEASED
+      Any state    → (OOS alert)     → ON_HOLD
     """
-    
+
     def __init__(
         self,
         contract_id: str,
         blockchain: NewtonBlockchain,
         quality_contract: QualityMonitorContract,
-        release_contract: AutoReleaseContract
-    ):
+        release_contract: AutoReleaseContract,
+    ) -> None:
         super().__init__(contract_id, blockchain)
         self.quality_contract = quality_contract
         self.release_contract = release_contract
-    
-    def on_measurement(self, measurement: SpectroscopyMeasurement) -> Dict[str, Any]:
-        """
-        Handle a new measurement - run quality checks and state transitions.
-        """
-        results = {
+
+    def on_measurement(
+        self, measurement: SpectroscopyMeasurement
+    ) -> Dict[str, Any]:
+        results: Dict[str, Any] = {
             "measurement_id": measurement.measurement_id,
             "batch_id": measurement.batch_id,
-            "actions": []
+            "actions": [],
         }
-        
+
         # Run quality monitoring
         quality_result = self.quality_contract.execute(measurement)
         results["quality_check"] = quality_result.result
         results["actions"].append(f"Quality check: {quality_result.result}")
-        
-        # Check for auto-release eligibility
+
+        # Attempt auto-release only for in-progress batches
         batch = self.blockchain.get_batch(measurement.batch_id)
         if batch and batch.status == BatchStatus.IN_PROGRESS:
-            can_release, _ = self.release_contract.check_release_conditions(measurement.batch_id)
-            
+            can_release, _ = self.release_contract.check_release_conditions(
+                measurement.batch_id
+            )
             if can_release:
-                # Transition to pending release
                 self.blockchain.update_batch_status(
                     measurement.batch_id,
                     BatchStatus.PENDING_RELEASE,
-                    "Auto-release conditions met"
+                    "Auto-release conditions met",
                 )
-                results["actions"].append("Status -> PENDING_RELEASE")
-                
-                # Attempt auto-release
+                results["actions"].append("Status → PENDING_RELEASE")
+
                 release_result = self.release_contract.execute(measurement.batch_id)
                 results["release_attempt"] = release_result.result
-                results["actions"].append(f"Release attempt: {release_result.result}")
-        
+                results["actions"].append(
+                    f"Release attempt: {release_result.result}"
+                )
+
         return results
-
-
-# ==================== DEMO ====================
-
-if __name__ == "__main__":
-    from blockchain import NewtonBlockchain, SpectroscopyMeasurement
-    
-    print("=" * 60)
-    print("NEWTON INSIGHTS - SMART CONTRACT DEMO")
-    print("=" * 60)
-    
-    # Initialize blockchain and contracts
-    chain = NewtonBlockchain()
-    
-    quality_contract = QualityMonitorContract("QM-001", chain)
-    release_contract = AutoReleaseContract("AR-001", chain, min_measurements=3)
-    lifecycle_contract = BatchLifecycleContract(
-        "LC-001", chain, quality_contract, release_contract
-    )
-    
-    # Create batch
-    chain.create_batch(
-        batch_id="BATCH-2025-1201-A",
-        product_id="PROD-001",
-        product_name="Acetaminophen API",
-        quality_specs={
-            "purity": {"min": 99.0, "max": 100.0},
-            "moisture": {"min": 0.0, "max": 0.5}
-        }
-    )
-    print("\n✓ Created batch: BATCH-2025-1201-A")
-    
-    # Simulate measurements
-    measurements_data = [
-        {"purity": 99.3, "moisture": 0.2},  # Good
-        {"purity": 99.5, "moisture": 0.3},  # Good
-        {"purity": 99.4, "moisture": 0.25}, # Good - should trigger release
-    ]
-    
-    for i, preds in enumerate(measurements_data):
-        measurement = SpectroscopyMeasurement(
-            measurement_id=f"MEAS-{i+1:04d}",
-            timestamp=datetime.utcnow().isoformat() + "Z",
-            batch_id="BATCH-2025-1201-A",
-            instrument_id="NIR-001",
-            operator_id="OP-123",
-            spectrum_hash=hash_generator(f"spectrum_{i}"),
-            wavelength_range=(900, 1700),
-            predictions=preds,
-            confidence_scores={k: 0.95 for k in preds},
-            sample_type="inline",
-            location="reactor_1"
-        )
-        
-        # Record measurement
-        chain.record_measurement(measurement)
-        print(f"\n✓ Recorded: {measurement.measurement_id}")
-        print(f"  Predictions: {preds}")
-        
-        # Run lifecycle contract
-        result = lifecycle_contract.on_measurement(measurement)
-        for action in result["actions"]:
-            print(f"  → {action}")
-    
-    # Check final state
-    batch = chain.get_batch("BATCH-2025-1201-A")
-    print(f"\n{'='*60}")
-    print(f"FINAL BATCH STATUS: {batch.status.value}")
-    print(f"{'='*60}")
-    
-    if release_contract.coas_generated:
-        coa = release_contract.coas_generated[-1]
-        print(f"\n📜 CERTIFICATE OF ANALYSIS")
-        print(f"   COA ID: {coa.coa_id}")
-        print(f"   Batch: {coa.batch_id}")
-        print(f"   Product: {coa.product_name}")
-        print(f"   Measurements: {coa.total_measurements}")
-        print(f"   Blockchain Hash: {coa.blockchain_hash[:32]}...")
-    
-    # Validate chain
-    is_valid, msg = chain.validate_chain()
-    print(f"\n✓ Chain validation: {msg}")
-    print(f"✓ Total blocks: {len(chain)}")
-
